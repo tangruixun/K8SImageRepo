@@ -24,7 +24,7 @@ jobs:
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       # Runs a single command using the runners shell
       #- name: Run a one-line script
@@ -46,7 +46,10 @@ jobs:
             echo "FROM $line" > $name/Dockerfile
 
             echo "Build image"
-            docker build . --file $name/Dockerfile  --tag $name:$version
+            docker build . \
+              --file $name/Dockerfile \
+              --tag $name:$version \
+              --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}"
 
             echo "Log in to registry"
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
