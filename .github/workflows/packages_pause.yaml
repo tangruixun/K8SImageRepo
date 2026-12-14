@@ -1,36 +1,100 @@
 name: Pause-Packages
-  
+
 on:
   schedule:
-    # * is a special character in YAML so you have to quote this string
-    #- cron:  '15 * * * *'
-    - cron:  '0 0 * * *'
+    - cron: '0 0 * * *'   # UTC 00:00 = 北京时间 08:00
   workflow_dispatch:
-    
 
 jobs:
-  push:
+  mirror:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       packages: write
       contents: read
-      
-    strategy:
-      fail-fast: false
-      matrix:
-        include:  
-          - podname: pause
-            version: latest
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Build image
-        run: docker build . --file pause/Dockerfile --tag ${{matrix.podname}}:${{matrix.version}}
-
-      - name: Log in to registry
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Push image
+      - name: Mirror pause image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          docker tag ${{matrix.podname}}:${{matrix.version}} ghcr.io/${{ github.repository_owner }}/${{matrix.podname}}-${{matrix.version}}:${{matrix.version}}
-          docker push ghcr.io/${{ github.repository_owner }}/${{matrix.podname}}-${{matrix.version}}:${{matrix.version}}
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR 要求小写
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+
+          src_repo="registry.k8s.io/pause"
+          dst_repo="ghcr.io/${owner}/pause"
+
+          # 找出最新的版本号 tag，比如 3.10
+          newest="$(skopeo list-tags "docker://${src_repo}" \
+                    | jq -r '.Tags[]' \
+                    | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+                    | sort -V | tail -n 1)"
+          [ -n "$newest" ] || { echo "::error::No version tags found for ${src_repo}"; exit 1; }
+          echo "Newest pause version: ${newest}"
+
+          # 原样读取 manifest 并算 sha256，用来判断目标是否已经和上游一致
+          manifest_sha() {
+            local raw
+            raw="$(skopeo inspect --raw "docker://\$1" 2>/dev/null)" || return 0
+            printf '%s' "$raw" | sha256sum | cut -d' ' -f1
+          }
+
+          {
+            echo "### pause"
+            echo "| Source | Target | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=()
+          errors_md=""
+          for tag in latest "$newest"; do
+            src="${src_repo}:${tag}"
+            dst="${dst_repo}:${tag}"
+
+            src_sha="$(manifest_sha "$src")"
+            if [ -z "$src_sha" ]; then
+              echo "::warning::Cannot read ${src}"
+              echo "| \`${src}\` | \`${dst}\` | ❌ source not found |" >> "$GITHUB_STEP_SUMMARY"
+              failed+=("$dst")
+              continue
+            fi
+
+            # latest 会变，所以比较内容，不只看 tag 存不存在
+            if [ "$src_sha" = "$(manifest_sha "$dst")" ]; then
+              echo "Skip ${dst} (up to date)"
+              echo "| \`${src}\` | \`${dst}\` | skipped |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            echo "Copy ${src} -> ${dst}"
+            if skopeo copy --all --retry-times 3 "docker://${src}" "docker://${dst}"; then
+              echo "| \`${src}\` | \`${dst}\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            # 第一次失败后开 debug 再试一次，抓 registry 返回的具体错误
+            echo "::warning::First attempt failed: ${dst}, retrying with --debug"
+            log="$(mktemp)"
+            if skopeo --debug copy --all "docker://${src}" "docker://${dst}" >"$log" 2>&1; then
+              echo "| \`${src}\` | \`${dst}\` | ✅ (retry) |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              detail="$(grep -iEv 'authorization|bearer|access_token|"token"' "$log" \
+                        | grep -iE 'denied|unauthorized|forbidden|status|errors|message' \
+                        | tail -n 20 || true)"
+              echo "---- registry response for ${dst} ----"
+              echo "$detail"
+              echo "--------------------------------------"
+              echo "| \`${src}\` | \`${dst}\` | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+              errors_md+=$'\n'"<details><summary>${dst}</summary>"$'\n\n```\n'"${detail}"$'\n```\n</details>\n'
+              failed+=("$dst")
+            fi
+            rm -f "$log"
+          done
+
+          if [ ${#failed[@]} -gt 0 ]; then
+            { echo; echo "### Errors"; echo "$errors_md"; } >> "$GITHUB_STEP_SUMMARY"
+            printf '::error::Failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
