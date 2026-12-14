@@ -22,11 +22,12 @@ jobs:
           set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR 要求小写
           echo "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          skopeo --version
 
           src_repo="registry.k8s.io/pause"
           dst_repo="ghcr.io/${owner}/pause"
 
-          # 找出最新的版本号 tag，比如 3.10
+          # 找出最新的版本号 tag，比如 3.10.2
           newest="$(skopeo list-tags "docker://${src_repo}" \
                     | jq -r '.Tags[]' \
                     | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
@@ -34,11 +35,16 @@ jobs:
           [ -n "$newest" ] || { echo "::error::No version tags found for ${src_repo}"; exit 1; }
           echo "Newest pause version: ${newest}"
 
-          # 原样读取 manifest 并算 sha256，用来判断目标是否已经和上游一致
+          # 原样读取 manifest 并算 sha256。失败时打印原因，返回空
           manifest_sha() {
-            local raw
-            raw="$(skopeo inspect --raw "docker://\$1" 2>/dev/null)" || return 0
-            printf '%s' "$raw" | sha256sum | cut -d' ' -f1
+            local raw err
+            err="$(mktemp)"
+            if raw="$(skopeo inspect --raw "docker://\$1" 2>"$err")"; then
+              printf '%s' "$raw" | sha256sum | cut -d' ' -f1
+            elif [ "${2:-}" != "quiet" ]; then
+              echo "::warning::inspect \$1 failed: $(grep -iEv 'authorization|bearer|token' "$err" | tail -n 3 | tr '\n' ' ')" >&2
+            fi
+            rm -f "$err"
           }
 
           {
@@ -54,15 +60,10 @@ jobs:
             dst="${dst_repo}:${tag}"
 
             src_sha="$(manifest_sha "$src")"
-            if [ -z "$src_sha" ]; then
-              echo "::warning::Cannot read ${src}"
-              echo "| \`${src}\` | \`${dst}\` | ❌ source not found |" >> "$GITHUB_STEP_SUMMARY"
-              failed+=("$dst")
-              continue
-            fi
+            dst_sha="$(manifest_sha "$dst" quiet)"   # 第一次跑时目标不存在是正常的，不报警告
 
-            # latest 会变，所以比较内容，不只看 tag 存不存在
-            if [ "$src_sha" = "$(manifest_sha "$dst")" ]; then
+            # 两边都读到了、内容也一样，才跳过；其他情况一律复制
+            if [ -n "$src_sha" ] && [ "$src_sha" = "$dst_sha" ]; then
               echo "Skip ${dst} (up to date)"
               echo "| \`${src}\` | \`${dst}\` | skipped |" >> "$GITHUB_STEP_SUMMARY"
               continue
@@ -74,14 +75,14 @@ jobs:
               continue
             fi
 
-            # 第一次失败后开 debug 再试一次，抓 registry 返回的具体错误
+            # 第一次失败：开 debug 再试一次，抓 registry 返回的具体错误
             echo "::warning::First attempt failed: ${dst}, retrying with --debug"
             log="$(mktemp)"
             if skopeo --debug copy --all "docker://${src}" "docker://${dst}" >"$log" 2>&1; then
               echo "| \`${src}\` | \`${dst}\` | ✅ (retry) |" >> "$GITHUB_STEP_SUMMARY"
             else
               detail="$(grep -iEv 'authorization|bearer|access_token|"token"' "$log" \
-                        | grep -iE 'denied|unauthorized|forbidden|status|errors|message' \
+                        | grep -iE 'denied|unauthorized|forbidden|status|errors|message|error' \
                         | tail -n 20 || true)"
               echo "---- registry response for ${dst} ----"
               echo "$detail"
