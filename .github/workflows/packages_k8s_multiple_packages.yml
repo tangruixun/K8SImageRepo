@@ -8,7 +8,7 @@ on:
 jobs:
   mirror:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       packages: write
       contents: read
@@ -18,6 +18,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
+          COPY_DELAY: '0'   # 每次成功复制后暂停的秒数，用来测试是不是限流
         run: |
           set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR 要求小写
@@ -29,8 +30,10 @@ jobs:
           echo "Kubernetes stable: ${k8s_version}"
 
           curl -fsSL "https://sbom.k8s.io/${k8s_version}/release" \
+            | tr -d '\r' \
             | grep "SPDXID: SPDXRef-Package-registry.k8s.io" \
             | grep -v sha256 \
+            | sed 's/[[:space:]]*$//' \
             | cut -d- -f3- \
             | sed 's/-/\//' \
             | sed -E 's/-(v[0-9]+\.[0-9]+\.[0-9]+[^ ]*)$/:\1/' \
@@ -46,6 +49,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=()
+          errors_md=""
           while IFS= read -r src <&3; do
             path="${src#*/}"          # kube-proxy-ppc64le:v1.37.4
             name="${path%%:*}"        # kube-proxy-ppc64le
@@ -58,21 +62,34 @@ jobs:
               continue
             fi
 
-            # 清掉 skopeo 的 blob 位置缓存，防止它把别的 GHCR package 里
-            # 已有的 layer 挂载过来（之前被拒就是这种情况）
-            rm -rf "$HOME/.local/share/containers/cache"
-
             echo "Copy ${src} -> ${dst}"
             if skopeo copy --all --retry-times 3 "docker://${src}" "docker://${dst}"; then
               echo "| \`${src}\` | \`${dst}\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+              sleep "$COPY_DELAY"
+              continue
+            fi
+
+            # 第一次失败：开 debug 再试一次，抓 registry 返回的具体错误
+            echo "::warning::First attempt failed: ${dst}, retrying with --debug"
+            log="$(mktemp)"
+            if skopeo --debug copy --all "docker://${src}" "docker://${dst}" >"$log" 2>&1; then
+              echo "| \`${src}\` | \`${dst}\` | ✅ (retry) |" >> "$GITHUB_STEP_SUMMARY"
             else
-              echo "::warning::Failed: ${dst}"
+              detail="$(grep -iEv 'authorization|bearer|access_token|"token"' "$log" \
+                        | grep -iE 'denied|unauthorized|forbidden|status|errors|message' \
+                        | tail -n 20 || true)"
+              echo "---- registry response for ${dst} ----"
+              echo "$detail"
+              echo "--------------------------------------"
               echo "| \`${src}\` | \`${dst}\` | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+              errors_md+=$'\n'"<details><summary>${dst}</summary>"$'\n\n```\n'"${detail}"$'\n```\n</details>\n'
               failed+=("$dst")
             fi
+            rm -f "$log"
           done 3< images.txt
 
           if [ ${#failed[@]} -gt 0 ]; then
+            { echo; echo "### Errors"; echo "$errors_md"; } >> "$GITHUB_STEP_SUMMARY"
             printf '::error::Failed: %s\n' "${failed[@]}"
             exit 1
           fi
