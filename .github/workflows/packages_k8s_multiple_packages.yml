@@ -1,62 +1,78 @@
-# This is a basic workflow to help you get started with Actions
-
 name: kube-multiple-packages
 
-# Controls when the workflow will run
 on:
   schedule:
-    # * is a special character in YAML so you have to quote this string
-    #- cron:  '15 * * * *'
-    - cron:  '0 0 * * *'
-  # Allows you to run this workflow manually from the Actions tab
+    - cron: '0 0 * * *'   # UTC 00:00 = 北京时间 08:00
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  mirror:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
-        packages: write
-        contents: read
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+      packages: write
+      contents: read
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      #- name: Run a one-line script
-      #  run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Mirror Kubernetes images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          curl -Ls "https://sbom.k8s.io/$(curl -Ls https://dl.k8s.io/release/stable.txt)/release" | grep "SPDXID: SPDXRef-Package-registry.k8s.io" |  grep -v sha256 | cut -d- -f3- | sed 's/-/\//' | sed 's/-v1/:v1/' > file.txt
-          cat file.txt | while IFS= read -r line; do
-            # Do something with each line                                                                                                                                                                     
-            name=$(echo "$line" | awk -F'[/:]' '{print $2}')
-            version=$(echo "$line" | awk -F':' '{print $NF}')
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR 要求小写
 
-            echo "Name: $name"
-            echo "Version: $version"
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          skopeo --version
 
-            mkdir -p $name
-            echo "FROM $line" > $name/Dockerfile
+          k8s_version="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+          echo "Kubernetes stable: ${k8s_version}"
 
-            echo "Build image"
-            docker build . \
-              --file $name/Dockerfile \
-              --tag $name:$version \
-              --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}"
+          curl -fsSL "https://sbom.k8s.io/${k8s_version}/release" \
+            | grep "SPDXID: SPDXRef-Package-registry.k8s.io" \
+            | grep -v sha256 \
+            | cut -d- -f3- \
+            | sed 's/-/\//' \
+            | sed -E 's/-(v[0-9]+\.[0-9]+\.[0-9]+[^ ]*)$/:\1/' \
+            | sort -u > images.txt
 
-            echo "Log in to registry"
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            
-            echo "Push image"
-            docker tag $name:$version ghcr.io/${{ github.repository_owner }}/$name-$version:$version
-            docker push ghcr.io/${{ github.repository_owner }}/$name-$version:$version
-          done
+          [ -s images.txt ] || { echo "::error::No images parsed from SBOM"; exit 1; }
+          echo "Found $(wc -l < images.txt) images"
 
-          cat file.txt | sed 's/registry\.k8s\.io/ghcr.io\/${{ github.repository_owner }}/'
+          {
+            echo "### Kubernetes ${k8s_version}"
+            echo "| Source | Target | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=()
+          while IFS= read -r src <&3; do
+            path="${src#*/}"          # kube-proxy-ppc64le:v1.37.4
+            name="${path%%:*}"        # kube-proxy-ppc64le
+            tag="${src##*:}"          # v1.37.4
+            dst="ghcr.io/${owner}/${name}:${tag}"
+
+            if skopeo inspect --raw "docker://${dst}" >/dev/null 2>&1; then
+              echo "Skip ${dst} (already exists)"
+              echo "| \`${src}\` | \`${dst}\` | skipped |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            # 清掉 skopeo 的 blob 位置缓存，防止它把别的 GHCR package 里
+            # 已有的 layer 挂载过来（之前被拒就是这种情况）
+            rm -rf "$HOME/.local/share/containers/cache"
+
+            echo "Copy ${src} -> ${dst}"
+            if skopeo copy --all --retry-times 3 "docker://${src}" "docker://${dst}"; then
+              echo "| \`${src}\` | \`${dst}\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::Failed: ${dst}"
+              echo "| \`${src}\` | \`${dst}\` | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+              failed+=("$dst")
+            fi
+          done 3< images.txt
+
+          if [ ${#failed[@]} -gt 0 ]; then
+            printf '::error::Failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
